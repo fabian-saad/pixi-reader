@@ -1,0 +1,15 @@
+.vscode/
+.idea/
+/init
+/rootfs/
+/*.img
+/ramdisk.cpio.gz
+/*.raw
+/*.png
+/*.pdf
+/books/
+/init backup/
+/temp/
+/twrp/
+/stock/*
+!/stock/bootimg.cfg
