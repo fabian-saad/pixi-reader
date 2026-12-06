@@ -4,6 +4,8 @@ A minimal operating system for the **Alcatel OneTouch Pixi 3 (8)** tablet (model
 
 Only the stock Linux kernel (3.10.54) is kept. Everything after it is **one statically linked C program** that runs as `/init` (PID 1): no shell, no dynamic libraries, no Android services. It draws straight into the framebuffer, reads the touchscreen from the input subsystem and talks to the hardware through the vendor kernel drivers.
 
+<p align="center"><img src="images/tablet.jpg" width="300"></p>
+
 ## Features
 
 - **Reading:** PDF, EPUB, TXT, CBZ and images (MuPDF), library with folders, search, on-screen keyboard, reading position per book, portrait and landscape, zoom
@@ -11,10 +13,17 @@ Only the stock Linux kernel (3.10.54) is kept. Everything after it is **one stat
 - **Audio:** MP3, WAV, OGG, M4A/AAC, FLAC, Opus through speaker or headphones, driven directly through MediaTek's `/dev/eac` driver (there is no ALSA device on this kernel)
 - **Video:** FFmpeg software decoding, synchronized to the audio clock
 - **Voice memos** with the built-in microphone
+- **Screenshots** with power + volume up (PNG, portrait and landscape)
 - **Device:** microSD card, USB mass storage mode, charging screen while powered off, clean shutdown, custom boot logo
 - German and English UI
 
 **Camera (work in progress):** both sensors (OV5670 rear, OV2680 front) are detected and stream into the SoC. Capturing frames into memory is not done yet.
+
+<p align="center">
+  <img src="images/library.png" width="200">
+  <img src="images/reader-menu.png" width="200">
+  <img src="images/audio.png" width="200">
+</p>
 
 ## Documentation
 
@@ -111,7 +120,7 @@ PIXI_FAKEFB=screen.raw PIXI_BOOKS=books qemu-arm-static ./init
 python3 -c "from PIL import Image; Image.frombytes('RGBA', (800, 1280), open('screen.raw', 'rb').read(), 'raw', 'BGRA').save('screen.png')"
 ```
 
-`PIXI_OPEN=<file>` opens a book instead of the library, `PIXI_MENU=1` shows its menu.
+`PIXI_OPEN=<file>` opens a book instead of the library, `PIXI_MENU=1` shows its menu, `PIXI_SHOT=1` saves a screenshot into `books/Screenshots`.
 
 ## Third-party code
 

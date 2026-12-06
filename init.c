@@ -3,12 +3,13 @@
 //
 // Replaces Android completely: reads PDF/EPUB/TXT/CBZ (MuPDF), plays audio and video
 // (FFmpeg, /dev/eac), records voice memos, handles microSD, USB mass storage,
-// charging while powered off and a clean shutdown.
+// charging while powered off, screenshots (power + volume up) and a clean shutdown.
 //
 // Testing on the PC (no tablet, with qemu-arm):
 //   PIXI_FAKEFB=screen.raw PIXI_BOOKS=books qemu-arm ./init
 //   -> renders the library into an 800x1280 BGRA raw file
-//   (PIXI_OPEN=<file> opens a book instead, PIXI_MENU=1 shows its menu)
+//   (PIXI_OPEN=<file> opens a book instead, PIXI_MENU=1 shows its menu,
+//    PIXI_SHOT=1 also saves a screenshot into books/Screenshots)
 //
 // Build: see build.sh
 
@@ -72,7 +73,7 @@
 
 #define BAR_H        8
 #define MENU_H       390
-#define VERSION      "1.10.2"
+#define VERSION      "1.12"
 #define SLIDER_X0    120
 #define TALL_MAX     8000
 #define SCROLL_SLOP  20
@@ -106,6 +107,7 @@ enum str {
     S_LIBRARY, S_CONTINUE, S_BOOK_1, S_BOOKS_N, S_PAGE_OF_LONG, S_PAGE_N, S_PAGES_NEW, S_PAGE_1_NEW, S_NEW,
     S_OPEN_ERR, S_CHG_CHARGING, S_CHG_FULL, S_CHG_HINT, S_CHG_STARTING, S_EMPTY_LIB, S_EMPTY_HINT1, S_EMPTY_HINT2, S_SD_REMOVED, S_LANGUAGE, S_RENAME, S_MOVE, S_DELETE, S_CANCEL, S_NEW_FOLDER, S_DEL_BOOK_Q, S_DEL_DIR_Q,
     S_CANT_UNDO, S_MOVE_HERE, S_MOVE_TO, S_N_SELECTED, S_DEL_MULTI_Q, S_USB_TITLE, S_USB_WAIT, S_USB_ON, S_USB_HINT, S_DONE, S_USB_NOSD, S_USB_FAIL, S_SEARCH, S_SEARCH_HINT, S_SEARCH_NONE, S_READ_PCT, S_TOO_BIG, S_DISCARD_HINT, S_CREATE, S_FOLDER, S_NOTE, S_NEW_NOTE, S_POWER_Q, S_POWER_OFF, S_SHUTTING, S_EXISTS, S_FAILED, S_NO_SUBFOLDERS, S_COPY, S_CUT, S_PASTE, S_SELECT_ALL, S_MEMO, S_SAVED,
+    S_SHOT_SAVED, S_SHOT_FAILED, S_MOVING,
     S_COUNT
 };
 
@@ -129,7 +131,7 @@ static const char *tr_table[LANG_COUNT][S_COUNT] = {
         [S_GOTO_TITLE]   = "Gehe zu Seite",
         [S_ABOUT_DESC]   = "PDF-Reader als eigenes Mini-Betriebssystem",
         [S_ABOUT_HW]     = "Hardware",
-        [S_ABOUT_BUILT]  = "Entwickelt Okt./Nov. 2026",
+        [S_ABOUT_BUILT]  = "Entwickelt Okt.-Dez. 2026",
         [S_TAP_CLOSE]    = "Tippen zum Schließen",
         [S_LIBRARY]      = "Bibliothek",
         [S_CONTINUE]     = "Weiterlesen",
@@ -182,6 +184,9 @@ static const char *tr_table[LANG_COUNT][S_COUNT] = {
         [S_NOTE]         = "Notiz",
         [S_MEMO]         = "Audio",
         [S_SAVED]        = "Gespeichert",
+        [S_SHOT_SAVED]   = "Screenshot gespeichert",
+        [S_SHOT_FAILED]  = "Screenshot fehlgeschlagen",
+        [S_MOVING]       = "Wird verschoben …",
         [S_NEW_NOTE]     = "Neue Notiz",
         [S_POWER_Q]      = "Ausschalten?",
         [S_POWER_OFF]    = "Ausschalten",
@@ -210,7 +215,7 @@ static const char *tr_table[LANG_COUNT][S_COUNT] = {
         [S_GOTO_TITLE]   = "Go to page",
         [S_ABOUT_DESC]   = "PDF reader as a tiny custom operating system",
         [S_ABOUT_HW]     = "Hardware",
-        [S_ABOUT_BUILT]  = "Developed Oct/Nov 2026",
+        [S_ABOUT_BUILT]  = "Developed Oct-Dec 2026",
         [S_TAP_CLOSE]    = "Tap to close",
         [S_LIBRARY]      = "Library",
         [S_CONTINUE]     = "Continue reading",
@@ -263,6 +268,9 @@ static const char *tr_table[LANG_COUNT][S_COUNT] = {
         [S_NOTE]         = "Note",
         [S_MEMO]         = "Audio",
         [S_SAVED]        = "Saved",
+        [S_SHOT_SAVED]   = "Screenshot saved",
+        [S_SHOT_FAILED]  = "Screenshot failed",
+        [S_MOVING]       = "Moving …",
         [S_NEW_NOTE]     = "New note",
         [S_POWER_Q]      = "Turn off?",
         [S_POWER_OFF]    = "Turn off",
@@ -709,6 +717,10 @@ struct app {
     int rep_kind, rep_x, rep_y, rep_np;
     int vol_held;
     long vol_rep_at;
+    int vol_before;
+    int vol_pending;
+    long shot_until;
+    int shot_ok;
 
     int menu;
     int about;
@@ -1260,12 +1272,17 @@ static int is_hidden_name(const char *n)
     return 0;
 }
 
+static int is_txt_name(const char *name)
+{
+    size_t n = strlen(name);
+    return n > 4 && strcasecmp(name + n - 4, ".txt") == 0;
+}
+
 // EPUB and TXT are reflowed (no fixed pages)
 static int is_reflow_name(const char *name)
 {
     size_t n = strlen(name);
-    return (n > 5 && strcasecmp(name + n - 5, ".epub") == 0) ||
-           (n > 4 && strcasecmp(name + n - 4, ".txt") == 0);
+    return (n > 5 && strcasecmp(name + n - 5, ".epub") == 0) || is_txt_name(name);
 }
 
 static int is_doc_name(const char *name)
@@ -3007,18 +3024,20 @@ static void draw_title(struct app *a, int y)
 static void draw_about(struct app *a)
 {
     char buf[128];
-    int y = a->LH / 2 - 340;
+    // Landscape is only 800 px high: start higher, gaps at s percent
+    int land = a->LW > a->LH;
+    int y = land ? 110 : a->LH / 2 - 340, s = land ? 85 : 100;
     ui_rect(a, 0, 0, a->LW, a->LH, a->c_white);
     draw_title(a, y);
-    draw_centered(a, y + 200, 28, 0x404040, tr(S_ABOUT_DESC));
+    draw_centered(a, y + 200 * s / 100, 28, 0x404040, tr(S_ABOUT_DESC));
     snprintf(buf, sizeof buf, "Version %s", VERSION);
-    draw_centered(a, y + 300, 28, 0x404040, buf);
-    draw_centered(a, y + 350, 28, 0x404040, tr(S_ABOUT_BUILT));
-    draw_centered(a, y + 460, 26, 0x707070, tr(S_ABOUT_HW));
-    draw_centered(a, y + 505, 24, 0x707070, "Alcatel Pixi 3 (8) · MediaTek MT8127");
-    draw_centered(a, y + 545, 24, 0x707070, "Linux 3.10 · MuPDF 1.24.10");
-    draw_centered(a, y + 660, 30, 0x3080E0, "fabiansaad.com");
-    draw_centered(a, a->LH - 80, 24, 0xA0A0A0, tr(S_TAP_CLOSE));
+    draw_centered(a, y + 300 * s / 100, 28, 0x404040, buf);
+    draw_centered(a, y + 350 * s / 100, 28, 0x404040, tr(S_ABOUT_BUILT));
+    draw_centered(a, y + 460 * s / 100, 26, 0x707070, tr(S_ABOUT_HW));
+    draw_centered(a, y + 505 * s / 100, 24, 0x707070, "Alcatel Pixi 3 (8) · MediaTek MT8127");
+    draw_centered(a, y + 545 * s / 100, 24, 0x707070, "Linux 3.10 · MuPDF 1.24.10");
+    draw_centered(a, y + 660 * s / 100, 30, 0x3080E0, "fabiansaad.com");
+    draw_centered(a, a->LH - (land ? 50 : 80), 24, 0xA0A0A0, tr(S_TAP_CLOSE));
 }
 
 /* ---------- Zoom ---------- */
@@ -3376,6 +3395,7 @@ static void draw_player(struct app *a);
 static void draw_video(struct app *a);
 static void draw_recorder(struct app *a);
 static void draw_volume_overlay(struct app *a);
+static void draw_shot_overlay(struct app *a);
 
 static void compose_base(struct app *a)
 {
@@ -3450,6 +3470,10 @@ static void compose(struct app *a)
         draw_power_dialog(a);
         fb_show(a->fb);
     }
+    if (a->shot_until) {
+        draw_shot_overlay(a);
+        fb_show(a->fb);
+    }
 }
 
 static void go_to_page(struct app *a, int p)
@@ -3514,6 +3538,7 @@ static void toggle_rotation(struct app *a)
 static const char *sd_root = SD_MOUNT;
 static char sd_name[32];
 static int sd_fake;
+static int usb_active;   // SD card lent to the PC as USB mass storage
 
 static int sd_find(char *name, size_t len)
 {
@@ -3581,6 +3606,13 @@ static int in_sd(const char *path)
 {
     size_t n = strlen(sd_root);
     return sd_mounted() && strncmp(path, sd_root, n) == 0 && (path[n] == '/' || path[n] == 0);
+}
+
+// New files and folders go to the SD card if there is one, so they also show up
+// on the PC over USB. Otherwise (or while the card is lent to the PC) they stay internal.
+static const char *new_root(void)
+{
+    return sd_mounted() && !usb_active ? sd_root : lib_root;
 }
 
 // Top-level folders on the card that only contain system files
@@ -4228,6 +4260,8 @@ static void draw_lib_row(struct app *a, int i, int y)
                 snprintf(buf, sizeof buf, "%s", tr(S_NEW));
         } else if (e->broken)
             snprintf(buf, sizeof buf, "%s", tr(S_OPEN_ERR));
+        else if (reflow && e->permille >= 0 && is_txt_name(e->name))
+            buf[0] = 0;   // TXT files are mostly notes: no "% read"
         else if (reflow && e->permille >= 0)
             snprintf(buf, sizeof buf, tr(S_READ_PCT), (e->permille + 5) / 10);
         else if (reflow)
@@ -4248,7 +4282,7 @@ static void draw_lib_row(struct app *a, int i, int y)
         if (audio && alen > 0 && e->kind == E_PDF) {
             list_rect(a, tx, y + 130, maxw, 6, a->c_light);
             list_rect(a, tx, y + 130, (int)((long long)maxw * (ams < alen ? ams : alen) / alen), 6, a->c_blue);
-        } else if (reflow && e->permille >= 0 && e->kind == E_PDF) {
+        } else if (reflow && e->permille >= 0 && e->kind == E_PDF && !is_txt_name(e->name)) {
             list_rect(a, tx, y + 130, maxw, 6, a->c_light);
             list_rect(a, tx, y + 130, maxw * e->permille / 1000, 6, a->c_blue);
         } else if (!reflow && e->opened && e->pages > 1 && e->kind == E_PDF) {
@@ -4591,6 +4625,14 @@ static void draw_volume_overlay(struct app *a)
     draw_speaker(a, x + 50, y + h / 2, 26, s.volume, a->c_white, a->c_panel);
     ui_rect(a, x + 100, y + h / 2 - 4, w - 140, 8, a->c_button);
     ui_rect(a, x + 100, y + h / 2 - 4, (w - 140) * s.volume / 100, 8, a->c_blue);
+}
+
+static void draw_shot_overlay(struct app *a)
+{
+    const char *s = tr(a->shot_ok ? S_SHOT_SAVED : S_SHOT_FAILED);
+    int w = (int)text_width(a, s, 26) + 60, h = 70, x = (a->LW - w) / 2, y = HDR_H + 30;
+    ui_rect(a, x, y, w, h, a->c_panel);
+    draw_centered(a, y + 44, 26, 0xFFFFFF, s);
 }
 
 static void save_audio_pos(const char *path, long ms, long len);
@@ -5048,7 +5090,7 @@ static void start_memo(struct app *a)
         audio_stop_wait();
     }
     char dir[1024], fn[300], path[1400];
-    join(dir, sizeof dir, lib_root, a->lib_dir, NULL);
+    join(dir, sizeof dir, new_root(), a->lib_dir, NULL);
     mkdir_p(dir);
     for (int i = 1; i < 10000; i++) {
         snprintf(fn, sizeof fn, "%s %d.wav", tr(S_MEMO), i);
@@ -5376,7 +5418,6 @@ static void go_library(struct app *a)
 }
 
 // Card inserted or removed? (every 2 s from the main loop)
-static int usb_active;
 
 static void sd_poll(struct app *a)
 {
@@ -5516,6 +5557,148 @@ static void pages_rename_prefix(const char *from, const char *to)
 static void fail_toast(struct app *a)
 {
     snprintf(a->toast, sizeof a->toast, tr(S_FAILED), strerror(errno));
+}
+
+/* ---------- Moving between internal storage and SD card ---------- */
+//
+// rename() cannot cross file systems, so a move to the card copies first and
+// deletes the original only after everything was copied.
+
+static int mv_copy_file(const char *from, const char *to)
+{
+    static char buf[256 * 1024];
+    int in = open(from, O_RDONLY);
+    if (in < 0)
+        return -1;
+    struct stat st;
+    int out = fstat(in, &st) == 0 ? open(to, O_WRONLY | O_CREAT | O_EXCL, 0644) : -1;
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    int rc = 0;
+    ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        for (char *p = buf; n > 0; ) {
+            ssize_t w = write(out, p, (size_t)n);
+            if (w <= 0) {
+                rc = -1;
+                break;
+            }
+            p += w;
+            n -= w;
+        }
+        if (rc)
+            break;
+    }
+    if (n < 0)
+        rc = -1;
+    if (rc == 0) {
+        struct timespec ts[2] = { st.st_atim, st.st_mtim };   // keep the file date
+        futimens(out, ts);
+        if (fsync(out) != 0)
+            rc = -1;
+    }
+    if (close(out) != 0)
+        rc = -1;
+    close(in);
+    if (rc)
+        unlink(to);
+    return rc;
+}
+
+static int mv_copy_tree(const char *from, const char *to)
+{
+    struct stat st;
+    if (stat(from, &st) != 0)
+        return -1;
+    if (!S_ISDIR(st.st_mode))
+        return mv_copy_file(from, to);
+    if (mkdir(to, 0775) != 0)
+        return -1;
+    DIR *d = opendir(from);
+    if (!d)
+        return -1;
+    struct dirent *de;
+    int rc = 0;
+    while (rc == 0 && (de = readdir(d))) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char f[1024], t[1024];
+        snprintf(f, sizeof f, "%s/%s", from, de->d_name);
+        snprintf(t, sizeof t, "%s/%s", to, de->d_name);
+        rc = mv_copy_tree(f, t);
+    }
+    closedir(d);
+    return rc;
+}
+
+// Move a file or folder to a name that does not exist yet
+static int move_path(const char *from, const char *to)
+{
+    struct stat st;
+    if (lstat(to, &st) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (rename(from, to) == 0)
+        return 0;
+    if (errno != EXDEV)
+        return -1;
+    if (mv_copy_tree(from, to) != 0) {
+        int e = errno;
+        rm_rf(to);   // only the half-finished copy, the original stays
+        errno = e;
+        return -1;
+    }
+    return rm_rf(from);
+}
+
+// Move the contents of `from` into the existing folder `to`. Names that exist in
+// both stay where they are and are counted as conflicts.
+static int merge_dir(const char *from, const char *to, int *conflicts)
+{
+    // Read all names first, the folder changes while moving
+    char (*names)[256] = NULL;
+    int n = 0, cap = 0, rc = 0;
+    DIR *d = opendir(from);
+    if (!d)
+        return -1;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 || strlen(de->d_name) >= 256)
+            continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 32;
+            names = realloc(names, cap * sizeof *names);
+        }
+        snprintf(names[n++], 256, "%s", de->d_name);
+    }
+    closedir(d);
+    for (int i = 0; i < n; i++) {
+        char f[1024], t[1024];
+        struct stat sf, stt;
+        snprintf(f, sizeof f, "%s/%s", from, names[i]);
+        snprintf(t, sizeof t, "%s/%s", to, names[i]);
+        if (stat(f, &sf) != 0)
+            continue;
+        if (stat(t, &stt) != 0) {
+            if (move_path(f, t) != 0)
+                rc = -1;
+            else if (S_ISDIR(sf.st_mode))
+                pages_rename_prefix(f, t);
+            else
+                pages_rename(f, t);
+        } else if (S_ISDIR(sf.st_mode) && S_ISDIR(stt.st_mode)) {
+            if (merge_dir(f, t, conflicts) != 0)
+                rc = -1;
+        } else {
+            (*conflicts)++;
+        }
+    }
+    free(names);
+    rmdir(from);   // only succeeds if nothing was left behind
+    return rc;
 }
 
 /* ===================================================================== */
@@ -5710,9 +5893,82 @@ static void do_new_folder(struct app *a, const char *name)
         return;
     }
     char p[1024];
-    join(p, sizeof p, lib_root, a->lib_dir, name);
+    join(p, sizeof p, new_root(), a->lib_dir, name);
     if (mkdir_p(p) != 0)
         fail_toast(a);
+}
+
+/* ---------- Screenshot (power + volume up) ---------- */
+//
+// Saves the screen as "Screenshot N.png" in the library folder "Screenshots".
+// In landscape the picture is turned upright (1280x800).
+
+#define SHOT_DIR     "Screenshots"
+#define SHOT_SHOW_MS 1500
+#define SHOT_WAIT_MS 150   // volume up waits this long in case power follows
+
+static int shot_save(struct app *a)
+{
+    fz_context *ctx = a->ctx;
+    struct fb *f = a->fb;
+    char dir[1024], fn[64], path[1100], tmp[1200];
+    join(dir, sizeof dir, new_root(), SHOT_DIR, NULL);
+    if (mkdir_p(dir) != 0)
+        return 0;
+    snprintf(fn, sizeof fn, "Screenshot 1.png");
+    for (int i = 2; name_exists_anywhere(SHOT_DIR, fn) && i < 100000; i++)
+        snprintf(fn, sizeof fn, "Screenshot %d.png", i);
+    snprintf(path, sizeof path, "%s/%s", dir, fn);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+
+    int ok = 0;
+    fz_pixmap *pix = NULL;
+    fz_var(pix);
+    fz_try(ctx) {
+        pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), a->LW, a->LH, NULL, 0);
+        unsigned char *s = fz_pixmap_samples(ctx, pix);
+        ptrdiff_t stride = fz_pixmap_stride(ctx, pix);
+        const struct fb_var_screeninfo *v = &f->var;
+        for (int y = 0; y < a->LH; y++) {
+            unsigned char *d = s + (size_t)y * stride;
+            for (int x = 0; x < a->LW; x++) {
+                // Logical (x, y) -> physical pixel, the same mapping as ui_rect()
+                int px = a->rot ? a->W - 1 - y : x;
+                int py = a->rot ? x : y;
+                uint32_t p = *(const uint32_t *)(f->mem + (size_t)py * f->fix.line_length + (size_t)px * 4);
+                *d++ = (uint8_t)(p >> v->red.offset);
+                *d++ = (uint8_t)(p >> v->green.offset);
+                *d++ = (uint8_t)(p >> v->blue.offset);
+            }
+        }
+        // Write to a temporary name first, so a power cut never leaves half a PNG
+        fz_save_pixmap_as_png(ctx, pix, tmp);
+        ok = 1;
+    }
+    fz_always(ctx)
+        fz_drop_pixmap(ctx, pix);
+    fz_catch(ctx) {
+        log_msg("<3>pixi: Screenshot: %s\n", fz_caught_message(ctx));
+    }
+    if (ok && rename(tmp, path) != 0)
+        ok = 0;
+    if (!ok)
+        unlink(tmp);
+    sync();
+    return ok;
+}
+
+static void screenshot(struct app *a)
+{
+    // Redraw without volume bar or old note, they should not be in the picture
+    a->vol_until = 0;
+    a->shot_until = 0;
+    compose(a);
+    a->shot_ok = shot_save(a);
+    a->shot_until = now_ms() + SHOT_SHOW_MS;
+    if (a->shot_ok && a->view == V_LIB && !a->sheet && !a->selmode)
+        lib_load(a);
+    compose(a);
 }
 
 static void do_rename(struct app *a, const char *name)
@@ -5789,41 +6045,59 @@ static void delete_entry(struct app *a, struct entry *e)
         fail_toast(a);
 }
 
-// Move one entry into the target folder a->mv_rel (each on its own storage)
+// Move one entry into a->mv_rel, onto the card if there is one (new_root())
 static int move_entry(struct app *a, struct entry *e)
 {
     struct stat st;
+    char dest[1024], to[1300];
+    join(dest, sizeof dest, new_root(), a->mv_rel, NULL);
+    snprintf(to, sizeof to, "%s/%s", dest, e->name);
     if (e->kind == E_DIR) {
+        // A library folder can have two halves (internal and SD) with the same name
         const char *bases[2] = { lib_root, sd_mounted() ? sd_root : NULL };
+        char half[2][1024];
+        int to_is_half = 0, conflicts = 0;
         for (int i = 0; i < 2; i++) {
-            if (!bases[i])
+            half[i][0] = 0;
+            if (bases[i])
+                join(half[i], sizeof half[i], bases[i], e->rel, NULL);
+            if (half[i][0] && strcmp(half[i], to) == 0)
+                to_is_half = 1;
+        }
+        if (stat(to, &st) == 0 && !to_is_half) {
+            snprintf(a->toast, sizeof a->toast, "%s", tr(S_EXISTS));
+            return -1;
+        }
+        if (mkdir_p(dest) != 0) {
+            fail_toast(a);
+            return -1;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (!half[i][0] || stat(half[i], &st) != 0 || strcmp(half[i], to) == 0)
                 continue;
-            char from[1024], dest[1024], to[1300];
-            join(from, sizeof from, bases[i], e->rel, NULL);
-            if (stat(from, &st) != 0)
-                continue;
-            join(dest, sizeof dest, bases[i], a->mv_rel, NULL);
-            snprintf(to, sizeof to, "%s/%s", dest, e->name);
             if (stat(to, &st) == 0) {
-                snprintf(a->toast, sizeof a->toast, "%s", tr(S_EXISTS));
-                return -1;
-            }
-            if (mkdir_p(dest) != 0 || rename(from, to) != 0) {
+                if (merge_dir(half[i], to, &conflicts) != 0) {
+                    fail_toast(a);
+                    return -1;
+                }
+            } else if (move_path(half[i], to) != 0) {
                 fail_toast(a);
                 return -1;
+            } else {
+                pages_rename_prefix(half[i], to);
             }
-            pages_rename_prefix(from, to);
         }
+        if (conflicts)
+            snprintf(a->toast, sizeof a->toast, "%s", tr(S_EXISTS));
         return 0;
     }
-    char dest[1024], to[1300];
-    join(dest, sizeof dest, e->sd ? sd_root : lib_root, a->mv_rel, NULL);
-    snprintf(to, sizeof to, "%s/%s", dest, e->name);
+    if (strcmp(to, e->path) == 0)
+        return 0;
     if (stat(to, &st) == 0) {
         snprintf(a->toast, sizeof a->toast, "%s", tr(S_EXISTS));
         return -1;
     }
-    if (mkdir_p(dest) != 0 || rename(e->path, to) != 0) {
+    if (mkdir_p(dest) != 0 || move_path(e->path, to) != 0) {
         fail_toast(a);
         return -1;
     }
@@ -5831,13 +6105,43 @@ static int move_entry(struct app *a, struct entry *e)
     return 0;
 }
 
+// "Move here": the folder changes, or internal entries can go onto the card
+static int move_useful(struct app *a)
+{
+    if (strcmp(a->mv_rel, a->lib_dir) != 0)
+        return 1;
+    if (new_root() == lib_root)
+        return 0;
+    for (int i = 0; i < a->nent; i++) {
+        struct entry *e = &a->ent[i];
+        if (!e->selected || e->kind == E_CONTINUE)
+            continue;
+        if (e->kind == E_DIR) {
+            char p[1024];
+            struct stat st;
+            join(p, sizeof p, lib_root, e->rel, NULL);
+            if (stat(p, &st) == 0)
+                return 1;
+        } else if (!e->sd) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void do_move_selected(struct app *a)
 {
-    if (strcmp(a->mv_rel, a->lib_dir) == 0)
+    if (!move_useful(a))
         return;
+    // Copying videos onto the card takes a moment
+    int w = (int)text_width(a, tr(S_MOVING), 28) + 80, h = 90;
+    ui_rect(a, (a->LW - w) / 2, (a->LH - h) / 2, w, h, a->c_panel);
+    draw_centered(a, a->LH / 2 + 10, 28, 0xFFFFFF, tr(S_MOVING));
+    fb_show(a->fb);
     for (int i = 0; i < a->nent; i++)
         if (a->ent[i].selected && a->ent[i].kind != E_CONTINUE)
             move_entry(a, &a->ent[i]);
+    sync();
 }
 
 static void do_delete_selected(struct app *a)
@@ -5952,7 +6256,7 @@ static void draw_move(struct app *a)
     ui_rect(a, 0, bottom, a->LW, a->LH - bottom, a->c_panel);
     int w = (a->LW - 80) / 2;
     draw_button(a, 30, bottom + 25, w, 70, tr(S_CANCEL), 28);
-    int same = strcmp(a->lib_dir, a->mv_rel) == 0;
+    int same = !move_useful(a);
     ui_rect(a, 50 + w, bottom + 25, w, 70, same ? a->c_button : a->c_blue);
     float tw = text_width(a, tr(S_MOVE_HERE), 28);
     draw_text(a, 50 + w + (w - tw) / 2, bottom + 70, 28, same ? 0x909090 : 0xFFFFFF, tr(S_MOVE_HERE));
@@ -7473,7 +7777,7 @@ static void do_new_note(struct app *a, const char *name)
         sheet_close(a, 0);
         return;
     }
-    join(dir, sizeof dir, lib_root, a->lib_dir, NULL);
+    join(dir, sizeof dir, new_root(), a->lib_dir, NULL);
     mkdir_p(dir);
     snprintf(path, sizeof path, "%s/%s", dir, fn);
     if (strlen(path) >= sizeof a->path) {
@@ -8828,8 +9132,8 @@ int main(void)
     // Set up MuPDF
     a.ctx = fz_new_context(NULL, NULL, 64 << 20);
     fz_register_document_handlers(a.ctx);
-    // EPUB/TXT: some margin, justified text, wrap long lines
-    fz_set_user_css(a.ctx, "@page { margin: 1.4em 1.5em } body { text-align: justify } "
+    // EPUB/TXT: some margin, justified text, wrap long lines and overlong words
+    fz_set_user_css(a.ctx, "@page { margin: 1.4em 1.5em } body { text-align: justify; overflow-wrap: break-word } "
                            "pre { white-space: pre-wrap; text-align: left; font-family: serif }");
     a.font = fz_new_base14_font(a.ctx, "Helvetica");
     a.screen = fz_new_pixmap_with_data(a.ctx, fz_device_bgr(a.ctx), a.W, a.H, NULL, 1,
@@ -8886,6 +9190,8 @@ int main(void)
     a.about = getenv("PIXI_ABOUT") != NULL;
     a.qs = getenv("PIXI_QS") != NULL;
     compose(&a);
+    if (getenv("PIXI_FAKEFB") && getenv("PIXI_SHOT"))
+        screenshot(&a);
     int ok = 1;
     long sd_checked = now_ms(), last_ev_ms = 0;
 
@@ -8947,7 +9253,7 @@ dump:
         int au_live = audio_active(&astat) && astat.state == A_PLAY && !a.screen_off && !a.about &&
                       (a.view == V_PLAYER || (a.view == V_LIB && !a.sheet));
         int rc = poll(pfd, np + (vid.pipe_r >= 0), a.view == V_REC ? 100 : a.view == V_VIDEO && a.vo_on ? 200 : a.rep_at || a.vol_held ? 30 : pk_down || lib_finger ? 100 : finger ? (a.pinching ? PINCH_REST_MS : 150) :
-                               a.tap_waiting ? 60 : need_thumb >= 0 ? 0 : a.vol_until ? 200 : au_live ? 500 : 1000);
+                               a.tap_waiting ? 60 : need_thumb >= 0 ? 0 : a.vol_until || a.shot_until ? 200 : au_live ? 500 : 1000);
         if (rc > 0 && vid.pipe_r >= 0 && (pfd[np].revents & POLLIN)) {
             char b[64];
             while (read(vid.pipe_r, b, sizeof b) > 0) {}
@@ -8974,7 +9280,9 @@ dump:
         }
         if (a.vol_held && now_ms() >= a.vol_rep_at) {
             volume_key(&a, a.vol_held > 0);
-            a.vol_rep_at = now_ms() + 120;
+            // Delayed first step of volume up: repeat starts at the usual time
+            a.vol_rep_at = now_ms() + (a.vol_pending ? KREP_DELAY - SHOT_WAIT_MS : 120);
+            a.vol_pending = 0;
             if (!a.screen_off)
                 compose(&a);
         }
@@ -8983,8 +9291,13 @@ dump:
             if (!a.screen_off)
                 compose(&a);
         }
+        if (a.shot_until && now_ms() > a.shot_until) {
+            a.shot_until = 0;
+            if (!a.screen_off)
+                compose(&a);
+        }
 
-        // Power key: short = screen off/on, long = "Power off?" dialog
+        // Power key: short = screen off/on, long = "Power off?" dialog, + volume up = screenshot
         int key_event = 0;
         for (int i = 0; i < nk; i++) {
             if (rc <= 0 || !(pfd[nt + i].revents & POLLIN))
@@ -8992,13 +9305,33 @@ dump:
             struct input_event ev;
             while (read(pk[i], &ev, sizeof ev) == sizeof ev) {
                 if (ev.type == EV_KEY && (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN)) {
-                    if (ev.value == 1) {
-                        volume_key(&a, ev.code == KEY_VOLUMEUP);
-                        a.vol_held = ev.code == KEY_VOLUMEUP ? 1 : -1;
+                    if (ev.value == 1 && ev.code == KEY_VOLUMEUP && pk_down && !a.screen_off) {
+                        // Power is already held: screenshot instead of louder
+                        pk_long = 1;
+                        screenshot(&a);
+                    } else if (ev.value == 1 && ev.code == KEY_VOLUMEUP) {
+                        // Wait in case power follows (screenshot, volume stays)
+                        struct au_status vs;
+                        audio_status(&vs);
+                        a.vol_before = vs.volume;
+                        a.vol_held = 1;
+                        a.vol_pending = 1;
+                        a.vol_rep_at = now_ms() + SHOT_WAIT_MS;
+                    } else if (ev.value == 1) {
+                        volume_key(&a, 0);
+                        a.vol_held = -1;
+                        a.vol_pending = 0;
                         a.vol_rep_at = now_ms() + KREP_DELAY;
                         if (!a.screen_off)
                             compose(&a);
                     } else if (ev.value == 0) {
+                        if (a.vol_pending && ev.code == KEY_VOLUMEUP) {
+                            // Released before the wait was over: one step
+                            volume_key(&a, 1);
+                            if (!a.screen_off)
+                                compose(&a);
+                        }
+                        a.vol_pending = 0;
                         a.vol_held = 0;
                         struct au_status as;
                         audio_status(&as);
@@ -9013,6 +9346,15 @@ dump:
                 if (ev.value == 1) {
                     pk_down = now_ms();
                     pk_long = 0;
+                    if (a.vol_held > 0 && !a.screen_off) {
+                        // Volume up already held: drop or undo its step, then screenshot.
+                        // pk_long = 1 keeps the release from switching the screen off.
+                        a.vol_held = 0;
+                        a.vol_pending = 0;
+                        audio_set_volume(a.vol_before);
+                        pk_long = 1;
+                        screenshot(&a);
+                    }
                 } else if (ev.value == 0 && pk_down) {
                     if (!pk_long) {
                         if (a.pw_ask) {
@@ -9138,7 +9480,8 @@ dump:
                         ly[k] = sy;
                     }
 
-                    int overlay = a.menu || a.numpad || a.about || a.pw_ask || a.sheet || a.view == V_LIB;
+                    // Pinch zoom only in the reader
+                    int overlay = a.menu || a.numpad || a.about || a.pw_ask || a.sheet || a.view != V_READER;
                     if (n == 0) {
                         if (a.pinching)
                             pinch_end(&a), compose(&a);

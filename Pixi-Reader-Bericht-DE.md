@@ -1,6 +1,6 @@
 # Pixi-Reader: ein eigenes Minimal-Betriebssystem für das Alcatel OneTouch Pixi 3 (8)
 
-**Projektbericht** | Fabian Saad | Oktober/November 2026
+**Projektbericht** | Fabian Saad | Oktober-Dezember 2026
 
 ---
 
@@ -22,6 +22,7 @@
    - 4.10 [Video (v1.9)](#410-video-v19)
    - 4.11 [Sprachmemos (v1.10)](#411-sprachmemos-v110)
    - 4.12 [Kamera (Zwischenstand)](#412-kamera-zwischenstand)
+   - 4.13 [Screenshots und SD-Karte (v1.11-v1.12)](#413-screenshots-und-sd-karte-v111-v112)
 5. [Endstand](#5-endstand)
 6. [Erkenntnisse](#6-erkenntnisse)
 7. [Offene Punkte](#7-offene-punkte)
@@ -31,6 +32,8 @@
 ---
 
 ## 1 Kurzfassung
+
+<img src="images/tablet.jpg" width="250" align="right" hspace="20">
 
 Ich habe auf einem alten Android-Tablet (Alcatel OneTouch Pixi 3 (8), Modell 8070, MediaTek MT8127) Android vollständig durch ein eigenes, minimales System ersetzt. Vom Original ist nur der Linux-Kernel (3.10.54) geblieben. Alles, was nach dem Kernel läuft, ist ein einziges, selbst geschriebenes, statisch gelinktes C-Programm, das als `/init` (PID 1) startet. In diesem System gibt es keine Shell, keine dynamischen Bibliotheken und keinen Android-Dienst.
 
@@ -43,6 +46,7 @@ Das Programm zeichnet direkt in den Framebuffer, liest den Touchscreen roh aus d
 - microSD-Karten einbinden und sich am PC als USB-Massenspeicher melden
 - im ausgeschalteten Zustand laden (eigene Ladeanzeige) und sauber ausschalten
 - mit eigenem Boot-Logo starten
+- Screenshots mit Power + Lauter aufnehmen
 
 Bei der Kamera bin ich so weit gekommen, dass beide Sensoren (OV5670 hinten, OV2680 vorne) erkannt werden und die Bilder am Chip ankommen. Das Schreiben der Bilder in den Arbeitsspeicher ist offen (Abschnitt 4.12 und 7).
 
@@ -650,9 +654,21 @@ PIXI_FAKEFB=screen.raw PIXI_BOOKS=books qemu-arm-static ./init
 python3 -c "from PIL import Image; Image.frombytes('RGBA', (800, 1280), open('screen.raw', 'rb').read(), 'raw', 'BGRA').save('screen.png')"
 ```
 
+<p align="center">
+  <img src="images/reader-menu.png" width="250"><br>
+  <i>Buch mit geöffnetem Menü</i>
+</p>
+
 ### 4.6 Gerätefunktionen (v0.10-v0.27)
 
 Ab v0.10 startet das Tablet in eine Bibliothek mit Ordnern und Vorschaubildern statt direkt in ein Buch, ab v0.19 lassen sich Ordner und Bücher über eine eigene Bildschirmtastatur verwalten, ab v0.23 gibt es eine Suche.
+
+<p align="center">
+  <img src="images/library.png" width="250">
+  <img src="images/settings.png" width="250">
+  <img src="images/library-select.png" width="250"><br>
+  <i>Bibliothek, Schnelleinstellungen, Auswahl von Dateien</i>
+</p>
 
 #### 4.6.1 Laden im ausgeschalteten Zustand (v0.10)
 
@@ -770,11 +786,21 @@ Get-FileHash C:\pixi-backup\logo\logo_neu.bin -Algorithm MD5
 
 Seitdem startet das Tablet mit meinem eigenen Logo.
 
+<p align="center">
+  <img src="images/bootlogo.png" width="250"><br>
+  <i>Das neue Boot-Logo</i>
+</p>
+
 ---
 
 ### 4.8 Weitere Formate und Texteditor (v1.1-v1.6)
 
 MuPDF kann mehr als PDF. Mit wenig Aufwand kamen Bilder und CBZ (v1.1) sowie EPUB und TXT (v1.4) dazu. Für TXT-Dateien habe ich einen einfachen Editor mit Bildschirmtastatur gebaut (v1.5: Cursor setzen und neue Notiz anlegen, Markieren und Kopieren/Einfügen kamen in v1.8 dazu). Der Reader war damit bei Version 1.6 fertig.
+
+<p align="center">
+  <img src="images/editor.png" width="250"><br>
+  <i>Texteditor</i>
+</p>
 
 ---
 
@@ -911,6 +937,11 @@ Beides funktionierte beim ersten Versuch: sauberer Ton aus Kopfhörer und Lautsp
 
 Im Reader läuft die Wiedergabe in einem eigenen Thread: Er dekodiert und schreibt in `/dev/eac`, die Oberfläche schickt nur Befehle (Abspielen, Pause, Spulen, Stopp) und liest den Zustand. Als Decoder dienen kleine Ein-Datei-Bibliotheken (minimp3, dr_wav, stb_vorbis), später zusätzlich FFmpeg.
 
+<p align="center">
+  <img src="images/audio.png" width="250"><br>
+  <i>Audio-Player</i>
+</p>
+
 Der erste Fehler zeigte sich. Im Reader kam kein Ton, aber in TWRP schon. Das Programm lief, zeigte die Zeit an, aber stumm. Im eigenen System gab es nämlich `/dev/eac` gar nicht. Der Stock-Kernel hat kein `devtmpfs` und in TWRP legt dessen `ueventd` die Gerätedatei an, aber bei mir niemand. Lösung (v1.7.1): `init` liest Major und Minor aus `/sys/class/misc/eac/dev` und legt den Knoten selbst an. Dazu kam ein kleines Protokoll, das sich über TWRP lesen lässt:
 ```powershell
 .\adb shell cat /data/pixi-audio.log
@@ -946,6 +977,11 @@ make -j$(nproc) && make install
 Die Tonspur spielt die vorhandene Audio-Engine. Ihre Abspielposition ist die Uhr: dekodierte Position minus das, was noch im Audio-SRAM wartet. Ein eigener Video-Thread dekodiert nur die Bildspur und wartet mit jedem Bild, bis die Ton-Uhr dessen Zeitpunkt erreicht hat. Bilder, die zu spät fertig werden, werden übersprungen. Das fertige Bild landet in einem von zwei Puffern in Framebuffer-Größe, der Hauptthread kopiert es auf den Bildschirm und zeichnet die Bedienelemente darüber. Hat ein Video keine Tonspur, läuft die Audio-Engine mit Stille, damit es trotzdem eine Uhr gibt.
 
 Als Nebeneffekt spielt der Audio-Player über FFmpeg jetzt auch M4A/AAC, FLAC und Opus, und Abtastraten, die der DAC nicht direkt kann, werden auf 48 kHz umgerechnet.
+
+<p align="center">
+  <img src="images/video.png" width="500"><br>
+  <i>Video im Querformat</i>
+</p>
 
 ---
 
@@ -1055,9 +1091,23 @@ Der nächste Schritt wäre es, die Bilder in den Arbeitsspeicher schreiben zu la
 
 ---
 
+### 4.13 Screenshots und SD-Karte (v1.11-v1.12)
+
+Für die Bilder in diesem Bericht brauchte ich eine Screenshot-Funktion. Drückt man Power und Lauter gleichzeitig, liest `init` den Framebuffer aus und speichert ihn mit MuPDF als PNG im Ordner "Screenshots" der Bibliothek. Im Querformat wird das Bild dabei gedreht, damit es aufrecht ist. Damit nicht bei jedem Screenshot auch die Lautstärke steigt, wartet die Lauter-Taste 150 ms, ob noch Power dazukommt.
+
+Mir fielen dabei ein paar Bugs auf, die ich korrigierte:
+
+- Sehr lange Wörter in TXT- und EPUB-Dateien wurden am Rand abgeschnitten.
+- Mit zwei Fingern im Video wurde der Bildschirm weiß, weil die Zoom-Geste auch dort aktiv war. Sie gilt jetzt nur noch beim Lesen.
+- Die Info-Seite war im Querformat abgeschnitten.
+
+Außerdem landeten Screenshots und neue Notizen im internen Speicher, den der PC über USB nicht sieht. Seit v1.12 kommen alle neuen Dateien und Ordner auf die SD-Karte, wenn eine eingesteckt ist. "Verschieben" bringt jetzt auch bestehende interne Dateien auf die Karte.
+
+---
+
 ## 5 Endstand
 
-**Was das System kann (Version 1.10.2):**
+**Was das System kann (Version 1.12):**
 
 | Bereich | Stand |
 |---|---|
@@ -1070,7 +1120,13 @@ Der nächste Schritt wäre es, die Bilder in den Arbeitsspeicher schreiben zu la
 | Aufnahme | Sprachmemos über das eingebaute Mikrofon (WAV, 16 kHz mono) |
 | Speicher | interner Speicher (`/data`), microSD (FAT32), USB-Massenspeicher zum PC |
 | Strom | Akkuanzeige, Helligkeit, Bildschirm aus/an, sauberes Ausschalten, Ladeanzeige im ausgeschalteten Zustand |
+| Screenshots | Power + Lauter, PNG im Ordner "Screenshots", Hoch- und Querformat |
 | Kamera | Sensoren erkannt und im Vorschau-Modus, Bilder kommen am Chip an, noch kein Foto |
+
+<p align="center">
+  <img src="images/about.png" width="250"><br>
+  <i>Info-Seite mit Versionsnummer</i>
+</p>
 
 Der Entwicklungszyklus:
 
@@ -1307,7 +1363,8 @@ Weitere Werkzeuge: `majority.py` (Mehrheitsentscheid über mehrere Dumps, 4.3.5)
 | Aktion | Ergebnis | USB-ID |
 |---|---|---|
 | Power | normaler Start -> Pixi-Reader | - |
-| Lauter + Power | Boot-Menü: Recovery (TWRP) / Fastboot / Normal (Lauter = weiter, Leiser = bestätigen) | Fastboot: `0BB4:0C01` |
+| Power + Lauter (im laufenden System) | Screenshot | - |
+| Lauter + Power beim Einschalten | Boot-Menü: Recovery (TWRP) / Fastboot / Normal (Lauter = weiter, Leiser = bestätigen) | Fastboot: `0BB4:0C01` |
 | Leiser + Power bzw. Leiser beim Anstecken | MTK-Factory-Mode (chinesisches Menü) | - |
 | ausgeschaltet, Lauter halten, Kabel anstecken | BROM-Modus (für mtkclient) | `0E8D:0003` |
 | ausgeschaltet, Kabel anstecken | kurz Preloader, dann Lademodus | `0E8D:2000` |

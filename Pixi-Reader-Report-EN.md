@@ -1,6 +1,6 @@
 # Pixi-Reader: a custom minimal operating system for the Alcatel OneTouch Pixi 3 (8)
 
-**Project report** | Fabian Saad | October/November 2026
+**Project report** | Fabian Saad | October-December 2026
 
 ---
 
@@ -22,6 +22,7 @@
    - 4.10 [Video (v1.9)](#410-video-v19)
    - 4.11 [Voice memos (v1.10)](#411-voice-memos-v110)
    - 4.12 [Camera (work in progress)](#412-camera-work-in-progress)
+   - 4.13 [Screenshots and SD card (v1.11-v1.12)](#413-screenshots-and-sd-card-v111-v112)
 5. [Final state](#5-final-state)
 6. [Lessons learned](#6-lessons-learned)
 7. [Open points](#7-open-points)
@@ -31,6 +32,8 @@
 ---
 
 ## 1 Summary
+
+<img src="images/tablet.jpg" width="250" align="right" hspace="20">
 
 On an old Android tablet (Alcatel OneTouch Pixi 3 (8), model 8070, MediaTek MT8127) I completely replaced Android with my own minimal system. Only the Linux kernel (3.10.54) remains from the original. Everything that runs after the kernel is a single, self-written, statically linked C program that starts as `/init` (PID 1). In this system there is no shell, no dynamic libraries and no Android service.
 
@@ -43,6 +46,7 @@ The program draws directly into the framebuffer, reads the touchscreen raw from 
 - mount microSD cards and show up on the PC as a USB mass storage device
 - charge while powered off (own charging screen) and shut down cleanly
 - boot with its own boot logo
+- take screenshots with power + volume up
 
 For the camera I got as far as both sensors (OV5670 rear, OV2680 front) being detected and the frames arriving at the chip. Writing the frames to memory is still open (sections 4.12 and 7).
 
@@ -650,9 +654,21 @@ PIXI_FAKEFB=screen.raw PIXI_BOOKS=books qemu-arm-static ./init
 python3 -c "from PIL import Image; Image.frombytes('RGBA', (800, 1280), open('screen.raw', 'rb').read(), 'raw', 'BGRA').save('screen.png')"
 ```
 
+<p align="center">
+  <img src="images/reader-menu.png" width="250"><br>
+  <i>Book with the menu open</i>
+</p>
+
 ### 4.6 Device features (v0.10-v0.27)
 
 From v0.10 on, the tablet starts into a library with folders and thumbnails instead of directly into a book. From v0.19 on, folders and books can be managed with my own on-screen keyboard, and from v0.23 on there is a search.
+
+<p align="center">
+  <img src="images/library.png" width="250">
+  <img src="images/settings.png" width="250">
+  <img src="images/library-select.png" width="250"><br>
+  <i>Library, quick settings, selecting files</i>
+</p>
 
 #### 4.6.1 Charging while powered off (v0.10)
 
@@ -770,11 +786,21 @@ Get-FileHash C:\pixi-backup\logo\logo_neu.bin -Algorithm MD5
 
 Since then the tablet boots with my own logo.
 
+<p align="center">
+  <img src="images/bootlogo.png" width="250"><br>
+  <i>The new boot logo</i>
+</p>
+
 ---
 
 ### 4.8 More formats and text editor (v1.1-v1.6)
 
 MuPDF can do more than PDF. With little effort, images and CBZ (v1.1) as well as EPUB and TXT (v1.4) were added. For TXT files I built a simple editor with an on-screen keyboard (v1.5: placing the cursor and creating new notes, selecting and copy/paste were added in v1.8). With that, the reader was complete at version 1.6.
+
+<p align="center">
+  <img src="images/editor.png" width="250"><br>
+  <i>Text editor</i>
+</p>
 
 ---
 
@@ -911,6 +937,11 @@ Both worked on the first try: a clean tone from headphones and speaker. Whether 
 
 In the reader, playback runs in its own thread: it decodes and writes to `/dev/eac`, while the UI only sends commands (play, pause, seek, stop) and reads the state. Small single-file libraries (minimp3, dr_wav, stb_vorbis) serve as decoders, later FFmpeg in addition.
 
+<p align="center">
+  <img src="images/audio.png" width="250"><br>
+  <i>Audio player</i>
+</p>
+
 Then the first bug showed up. In the reader there was no sound, but in TWRP there was. The program ran and showed the time, but stayed silent. In my own system, `/dev/eac` did not exist at all. The stock kernel has no `devtmpfs`, and in TWRP its `ueventd` creates the device node, but in my system nobody does. Solution (v1.7.1): `init` reads major and minor from `/sys/class/misc/eac/dev` and creates the node itself. In addition there is a small log that can be read via TWRP:
 
 ```powershell
@@ -947,6 +978,11 @@ make -j$(nproc) && make install
 The audio track is played by the existing audio engine. Its playback position is the clock: decoded position minus what is still waiting in the audio SRAM. A separate video thread decodes only the video track and waits with each frame until the audio clock has reached its timestamp. Frames that are finished too late are skipped. The finished frame lands in one of two framebuffer-sized buffers, and the main thread copies it to the screen and draws the controls on top. If a video has no audio track, the audio engine runs with silence so that there is still a clock.
 
 As a side effect, the audio player now also plays M4A/AAC, FLAC and Opus via FFmpeg, and sample rates that the DAC cannot handle directly are converted to 48 kHz.
+
+<p align="center">
+  <img src="images/video.png" width="500"><br>
+  <i>Video in landscape</i>
+</p>
 
 ---
 
@@ -1056,9 +1092,23 @@ The next step would be to have the frames written into memory (DMA) and then com
 
 ---
 
+### 4.13 Screenshots and SD card (v1.11-v1.12)
+
+For the pictures in this report I needed a screenshot function. Pressing power and volume up at the same time makes `init` read the framebuffer and save it as a PNG with MuPDF in the library folder "Screenshots". In landscape the picture is rotated so that it is upright. So that the volume does not go up with every screenshot, the volume up key waits 150 ms to see whether power follows.
+
+While doing this I noticed a few bugs, which I fixed:
+
+- Very long words in TXT and EPUB files were cut off at the edge.
+- Two fingers on a video turned the screen white, because the zoom gesture was active there too. It now only works while reading.
+- The About page was cut off in landscape.
+
+Also, screenshots and new notes ended up in the internal storage, which the PC cannot see over USB. Since v1.12, all new files and folders go to the SD card if one is inserted. "Move" now also brings existing internal files onto the card.
+
+---
+
 ## 5 Final state
 
-**What the system can do (version 1.10.2):**
+**What the system can do (version 1.12):**
 
 | Area | State |
 |---|---|
@@ -1071,7 +1121,13 @@ The next step would be to have the frames written into memory (DMA) and then com
 | Recording | voice memos via the built-in microphone (WAV, 16 kHz mono) |
 | Storage | internal storage (`/data`), microSD (FAT32), USB mass storage to the PC |
 | Power | battery indicator, brightness, screen off/on, clean shutdown, charging screen while powered off |
+| Screenshots | power + volume up, PNG in the folder "Screenshots", portrait and landscape |
 | Camera | sensors detected and in preview mode, frames arrive at the chip, no photo yet |
+
+<p align="center">
+  <img src="images/about.png" width="250"><br>
+  <i>About page with the version number</i>
+</p>
 
 The development cycle:
 
@@ -1308,7 +1364,8 @@ Further tools: `majority.py` (majority vote over several dumps, 4.3.5), `logotoo
 | Action | Result | USB ID |
 |---|---|---|
 | Power | normal boot -> Pixi-Reader | - |
-| Volume up + power | boot menu: Recovery (TWRP) / Fastboot / Normal (volume up = next, volume down = confirm) | Fastboot: `0BB4:0C01` |
+| Power + volume up (while running) | screenshot | - |
+| Volume up + power when switching on | boot menu: Recovery (TWRP) / Fastboot / Normal (volume up = next, volume down = confirm) | Fastboot: `0BB4:0C01` |
 | Volume down + power, or volume down while plugging in | MTK factory mode (Chinese menu) | - |
 | powered off, hold volume up, plug in the cable | BROM mode (for mtkclient) | `0E8D:0003` |
 | powered off, plug in the cable | preloader for a moment, then charging mode | `0E8D:2000` |
