@@ -61,7 +61,7 @@ Tested on Ubuntu under WSL.
 sudo apt install gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf abootimg cpio python3 git make
 ```
 
-**1. MuPDF** (once):
+**1. MuPDF**
 
 ```bash
 git clone --depth 1 --branch 1.24.10 --recurse-submodules --shallow-submodules \
@@ -77,21 +77,23 @@ make -j$(nproc) build=release OS=Linux OUT=build/arm \
 
 If the build fails with `$'\r': command not found`, run `git config --global core.autocrlf false` and clone again.
 
-**2. FFmpeg** (once):
+**2. FFmpeg**
 
 ```bash
 ./build-ffmpeg.sh
 ```
 
-**3. Stock kernel.** The vendor kernel is not part of this repository. Dump the `boot` partition of your own tablet (for example from TWRP) and extract it into `stock/`. The offset and size below are those of model 8070. Check them in `/proc/dumchar_info`.
+**3. Stock kernel**
+
+The vendor kernel is not part of this repository. Dump the `boot` partition of your own tablet (for example from TWRP) and extract it into `stock/`. The offset and size below are those of model 8070. Check them in `/proc/dumchar_info`.
 
 ```bash
 adb shell "dd if=/dev/block/mmcblk0 of=/tmp/boot.img bs=512 skip=125952 count=32768"
 adb pull /tmp/boot.img
-cd stock && abootimg -x ../boot.img      # -> bootimg.cfg, zImage, initrd.img
+cd stock && abootimg -x ../boot.img      # bootimg.cfg, zImage, initrd.img
 ```
 
-**4. Build:**
+**4. Build**
 
 ```bash
 ./build.sh
